@@ -1,4 +1,5 @@
 .DS_Store
+.llm-router-env
 zig-out/
 zig-cache/
 .zig-cache/

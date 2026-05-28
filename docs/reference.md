@@ -73,6 +73,7 @@ Each eval definition describes one eval and points to one JSONL dataset.
 | `default_run_count` | yes | Number of times each case should run by default. |
 | `service_allowlist` | no | Service names allowed for this eval. |
 | `tools` | no | OpenAI-compatible function tool schemas used by `tool_call` evals. |
+| `agent` | no | Multi-turn agent config with `max_turns`, `final_matcher`, and optional `required_tool_calls`. |
 
 Supported matcher config kinds:
 
@@ -81,7 +82,7 @@ Supported matcher config kinds:
 - `includes`: checks whether output contains `ideal`, with optional case
   sensitivity and whitespace trimming.
 - `json_fields`: checks that the output is a JSON object containing configured
-  root-level fields.
+  root-level fields. Common fenced JSON responses are accepted.
 - `model_grade`: configures an LLM judge with `judge_service`, optional
   `judge_model`, `rubric`, and `pass_score`. The judge prompt includes eval
   input, candidate output, optional `ideal`, and the rubric. The runner calls
@@ -89,6 +90,11 @@ Supported matcher config kinds:
   result. CLI users can override `judge_service` with `--judge-service`.
 - `tool_call`: validates that an OpenAI-style response contains the expected
   tool name and expected root-level argument values.
+
+`agent` extends tool use into a bounded multi-turn loop. The runner sends the
+prompt plus tool schemas, executes deterministic mock tools from dataset
+`tool_results`, appends tool results back into the conversation, and scores the
+final assistant answer with `agent.final_matcher`.
 
 Example model-graded matcher:
 
@@ -144,8 +150,48 @@ Example tool-calling eval:
 }
 ```
 
-`parameters_json` must parse as a JSON object. `tool_call` does not execute the
-tool or run a multi-turn loop.
+`parameters_json` must parse as a JSON object. `tool_call` remains the
+single-turn validation path.
+
+Example multi-turn agent eval:
+
+```json
+{
+  "id": "agent.weather_lookup",
+  "group": "agent",
+  "description": "Checks that the agent uses lookup_weather before answering.",
+  "dataset_path": "data/agent/weather_lookup/test.jsonl",
+  "split": "test",
+  "tools": [
+    {
+      "name": "lookup_weather",
+      "description": "Look up the current weather for a city.",
+      "parameters_json": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+    }
+  ],
+  "matcher": {
+    "kind": "includes",
+    "case_sensitive": false,
+    "trim_whitespace": true
+  },
+  "agent": {
+    "max_turns": 3,
+    "final_matcher": {
+      "kind": "includes",
+      "case_sensitive": false,
+      "trim_whitespace": true
+    },
+    "required_tool_calls": [
+      {
+        "name": "lookup_weather",
+        "arguments_json": "{\"city\":\"Melbourne\"}"
+      }
+    ]
+  },
+  "default_run_count": 1,
+  "service_allowlist": ["local-product"]
+}
+```
 
 ## Dataset Case
 
@@ -158,6 +204,7 @@ Datasets are newline-delimited JSON. Each non-empty line is one case.
 | `ideal` | no | Expected value used by matcher implementations. |
 | `expected_tool_calls` | no | Expected OpenAI-style tool call names and optional root-level argument values. |
 | `attachments` | no | Files attached to the case and resolved relative to the registry root. |
+| `tool_results` | no | Deterministic mock tool outputs keyed by tool name and optional expected argument JSON. |
 
 Example:
 
@@ -168,17 +215,30 @@ Example:
 Tool-calling case example:
 
 ```jsonl
-{"id":"case-1","input":"Search the web for the weather in Melbourne.","expected_tool_calls":[{"name":"search_web","arguments_json":"{\"query\":\"weather melbourne\"}"}]}
+{"id":"case-1","input":"Search the web for the weather in Melbourne.","expected_tool_calls":[{"name":"search_web"}]}
+```
+
+Agent case example:
+
+```jsonl
+{"id":"case-1","input":"Use the lookup_weather tool to get the weather in Melbourne, then answer with the temperature.","ideal":"18","tool_results":[{"name":"lookup_weather","arguments_json":"{\"city\":\"Melbourne\"}","result":"{\"city\":\"Melbourne\",\"temperature\":\"18C\",\"summary\":\"sunny\"}"}]}
 ```
 
 For `expected_tool_calls[*].arguments_json`, every expected root-level field
 must exist in the actual tool arguments and have the same JSON value. Extra
-actual argument fields are allowed.
+actual argument fields are allowed. Omit `arguments_json` when an eval should
+validate tool selection only, which is usually more stable for live-provider
+smoke tests.
+
+For `tool_results[*].arguments_json`, the default tool executor matches by tool
+name and exact root-level JSON values for the fields present in
+`arguments_json`. If `arguments_json` is omitted, any arguments for that tool
+name are accepted.
 
 Attachment example:
 
 ```jsonl
-{"id":"case-1","input":"Summarize the attached changelog.","ideal":"Mentions retries.","attachments":[{"kind":"file","path":"assets/changelogs/release.md","mime_type":"text/markdown","label":"release notes"}]}
+{"id":"case-1","input":"Summarize the attached changelog.","ideal":"retry metadata","attachments":[{"kind":"file","path":"assets/changelogs/release.md","mime_type":"text/markdown","label":"release notes"}]}
 ```
 
 Attachment fields:
@@ -207,11 +267,17 @@ Important fields:
 - `passed`, `score`, `failure_reason`
 - `status_code`, `attempt_count`, `retried`
 - `judge_attempt_count`, `judge_retried`, `judge_status_code` for model-graded evals
+- `turn_count`, `tool_call_count`, `tool_execution_count`, `agent_stopped_reason` for agent evals
 - `latency_ms`
 
 Service call failures are converted into failed run results with
 `failure_reason` set to the error name or upstream failure message. Retry
 attempts include candidate calls and model-grade judge calls.
+
+Custom service adapters should return `services.ChatCallResult.failure` when a
+request fails after one or more attempts. Throwing an error is reserved for
+fatal adapter errors such as allocation failure; thrown errors cannot carry
+`status_code`, `attempt_count`, or `retried` metadata.
 
 ## JSON Report Artifacts
 
@@ -238,6 +304,10 @@ attempts include candidate calls and model-grade judge calls.
       "judge_attempt_count": 0,
       "judge_retried": false,
       "judge_status_code": null,
+      "turn_count": 1,
+      "tool_call_count": 0,
+      "tool_execution_count": 0,
+      "agent_stopped_reason": null,
       "latency_ms": 42
     }
   ]

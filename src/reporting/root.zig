@@ -357,6 +357,22 @@ fn writeRunResultJson(json_writer: *std.json.Stringify, result: runner.RunResult
         try json_writer.write(@as(?u16, null));
     }
 
+    try json_writer.objectField("turn_count");
+    try json_writer.write(result.turn_count);
+
+    try json_writer.objectField("tool_call_count");
+    try json_writer.write(result.tool_call_count);
+
+    try json_writer.objectField("tool_execution_count");
+    try json_writer.write(result.tool_execution_count);
+
+    try json_writer.objectField("agent_stopped_reason");
+    if (result.agent_stopped_reason) |reason| {
+        try json_writer.write(reason);
+    } else {
+        try json_writer.write(@as(?[]const u8, null));
+    }
+
     try json_writer.objectField("latency_ms");
     try json_writer.write(result.latency_ms);
     try json_writer.endObject();
@@ -1106,6 +1122,10 @@ test "formatRunResultsJson writes machine readable run artifacts" {
     try std.testing.expectEqual(@as(i64, 0), runs[0].object.get("judge_attempt_count").?.integer);
     try std.testing.expect(!runs[0].object.get("judge_retried").?.bool);
     try std.testing.expect(runs[0].object.get("judge_status_code").? == .null);
+    try std.testing.expectEqual(@as(i64, 1), runs[0].object.get("turn_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), runs[0].object.get("tool_call_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), runs[0].object.get("tool_execution_count").?.integer);
+    try std.testing.expect(runs[0].object.get("agent_stopped_reason").? == .null);
 }
 
 test "formatRunResultsJson writes judge metadata" {
@@ -1125,6 +1145,10 @@ test "formatRunResultsJson writes judge metadata" {
         .judge_attempt_count = 3,
         .judge_retried = true,
         .judge_status_code = 200,
+        .turn_count = 2,
+        .tool_call_count = 1,
+        .tool_execution_count = 1,
+        .agent_stopped_reason = "final_answer",
         .latency_ms = 50,
     };
 
@@ -1142,6 +1166,10 @@ test "formatRunResultsJson writes judge metadata" {
     try std.testing.expectEqual(@as(i64, 3), run.get("judge_attempt_count").?.integer);
     try std.testing.expect(run.get("judge_retried").?.bool);
     try std.testing.expectEqual(@as(i64, 200), run.get("judge_status_code").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), run.get("turn_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), run.get("tool_call_count").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), run.get("tool_execution_count").?.integer);
+    try std.testing.expectEqualStrings("final_answer", run.get("agent_stopped_reason").?.string);
 }
 
 test "formatEvalReportsJson writes grouped aggregate artifacts" {

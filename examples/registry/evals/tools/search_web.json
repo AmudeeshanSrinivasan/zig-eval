@@ -1,7 +1,7 @@
 {
   "id": "tools.search_web",
   "group": "tools",
-  "description": "Checks that the product chooses the search_web tool with a query argument.",
+  "description": "Checks that the product chooses the search_web tool.",
   "dataset_path": "data/tools/search_web/test.jsonl",
   "split": "test",
   "tools": [

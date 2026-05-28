@@ -16,6 +16,7 @@ models.
 - Evaluate exact-match, includes, and required JSON field checks.
 - Evaluate model-graded checks through a configured LLM judge service.
 - Validate single-turn OpenAI-compatible tool calls and root-level arguments.
+- Execute deterministic multi-turn agent evals with mock tool results.
 - Run file-backed multimodal eval cases with built-in image and text-file
   rendering.
 - Call an OpenAI-compatible `POST /v1/chat/completions` endpoint.
@@ -75,6 +76,12 @@ Run a single-turn tool-calling eval:
 
 ```sh
 zig build run -- run --registry examples/registry --service local-product --eval tools.search_web
+```
+
+Run a multi-turn agent tool-execution eval:
+
+```sh
+zig build run -- run --registry examples/registry --service local-product --eval agent.weather_lookup
 ```
 
 Run a file-backed multimodal eval:
@@ -169,6 +176,7 @@ It includes:
 - one structured-output eval using `json_fields`
 - one quality eval using `model_grade`
 - one tool eval using `tool_call`
+- one agent eval using deterministic mock tool execution
 - two multimodal evals using text and image attachments
 
 ## Model-Graded Evals
@@ -186,11 +194,20 @@ model call and depend on the quality of the judge rubric.
 ## Tool-Calling Evals
 
 Use `tool_call` to check whether a product chooses the expected OpenAI-style
-tool and sends the expected root-level argument values. Eval definitions provide
-the tool schema, and dataset cases provide expected tool calls.
+tool. Dataset cases can also require exact root-level argument values, but
+tool-name-only checks are more stable for live-provider smoke tests.
 
-V3 validates tool selection and arguments only. It does not execute tools,
-simulate tool results, or run a multi-turn agent loop.
+`tool_call` remains the single-turn validation path.
+
+## Multi-Turn Agent Evals
+
+Use `agent` configs when the product must call a tool, receive a tool result,
+and then produce a final answer in a bounded multi-turn loop. The default V5
+path executes deterministic mock tools from dataset `tool_results`; real
+external tools require a custom `ToolExecutor`.
+
+Retry-aware custom service adapters should return `ChatCallResult.failure` so
+reports keep status code and attempt metadata.
 
 ## Multimodal File Evals
 

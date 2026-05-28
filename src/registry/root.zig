@@ -16,6 +16,7 @@ pub const EvalDefinition = struct {
     default_run_count: u32,
     service_allowlist: ?[]const []const u8 = null,
     tools: ?[]const ToolDefinition = null,
+    agent: ?AgentConfig = null,
 };
 
 pub const EvalCase = struct {
@@ -24,6 +25,7 @@ pub const EvalCase = struct {
     ideal: ?[]const u8 = null,
     expected_tool_calls: ?[]const ExpectedToolCall = null,
     attachments: ?[]const Attachment = null,
+    tool_results: ?[]const ToolResult = null,
 };
 
 pub const AttachmentKind = enum {
@@ -47,6 +49,18 @@ pub const ToolDefinition = struct {
 pub const ExpectedToolCall = struct {
     name: []const u8,
     arguments_json: ?[]const u8 = null,
+};
+
+pub const ToolResult = struct {
+    name: []const u8,
+    arguments_json: ?[]const u8 = null,
+    result: []const u8,
+};
+
+pub const AgentConfig = struct {
+    max_turns: u32,
+    final_matcher: matchers.MatcherConfig,
+    required_tool_calls: ?[]const ExpectedToolCall = null,
 };
 
 pub const LoadedEvalDefinition = struct {
@@ -246,17 +260,26 @@ fn parseEvalDefinition(
     const default_run_count = try parseRequiredU32(object, "default_run_count");
     if (default_run_count == 0) return error.InvalidEvalDefinition;
 
+    const tools = try parseOptionalTools(allocator, object, "tools");
+    const agent = try parseOptionalAgentConfig(allocator, object, "agent");
+    if (agent != null and !hasToolDefinitions(tools)) return error.InvalidEvalDefinition;
+
     return .{
-        .id = try dupRequiredString(allocator, object, "id"),
-        .group = try dupRequiredString(allocator, object, "group"),
-        .description = try dupRequiredString(allocator, object, "description"),
-        .dataset_path = try dupRequiredString(allocator, object, "dataset_path"),
-        .split = try dupRequiredString(allocator, object, "split"),
+        .id = try dupRequiredString(allocator, object, "id", error.InvalidEvalDefinition),
+        .group = try dupRequiredString(allocator, object, "group", error.InvalidEvalDefinition),
+        .description = try dupRequiredString(allocator, object, "description", error.InvalidEvalDefinition),
+        .dataset_path = try dupRequiredString(allocator, object, "dataset_path", error.InvalidEvalDefinition),
+        .split = try dupRequiredString(allocator, object, "split", error.InvalidEvalDefinition),
         .matcher = try parseRequiredMatcher(allocator, object),
         .default_run_count = default_run_count,
         .service_allowlist = try parseOptionalStringList(allocator, object, "service_allowlist"),
-        .tools = try parseOptionalTools(allocator, object, "tools"),
+        .tools = tools,
+        .agent = agent,
     };
+}
+
+fn hasToolDefinitions(tools: ?[]const ToolDefinition) bool {
+    return if (tools) |items| items.len > 0 else false;
 }
 
 fn parseEvalCase(
@@ -269,15 +292,17 @@ fn parseEvalCase(
     };
 
     return .{
-        .id = try dupRequiredString(allocator, object, "id"),
-        .input = try dupRequiredString(allocator, object, "input"),
-        .ideal = try dupOptionalString(allocator, object, "ideal"),
+        .id = try dupRequiredString(allocator, object, "id", error.InvalidEvalCase),
+        .input = try dupRequiredString(allocator, object, "input", error.InvalidEvalCase),
+        .ideal = try dupOptionalString(allocator, object, "ideal", error.InvalidEvalCase),
         .expected_tool_calls = try parseOptionalExpectedToolCalls(
             allocator,
             object,
             "expected_tool_calls",
+            error.InvalidEvalCase,
         ),
         .attachments = try parseOptionalAttachments(allocator, object, "attachments"),
+        .tool_results = try parseOptionalToolResults(allocator, object, "tool_results"),
     };
 }
 
@@ -313,12 +338,17 @@ fn parseOptionalTools(
             else => return error.InvalidEvalDefinition,
         };
 
-        const parameters_json = try dupRequiredString(allocator, tool_object, "parameters_json");
+        const parameters_json = try dupRequiredString(
+            allocator,
+            tool_object,
+            "parameters_json",
+            error.InvalidEvalDefinition,
+        );
         try validateToolParametersJson(allocator, parameters_json);
 
         try items.append(allocator, .{
-            .name = try dupRequiredString(allocator, tool_object, "name"),
-            .description = try dupRequiredString(allocator, tool_object, "description"),
+            .name = try dupRequiredString(allocator, tool_object, "name", error.InvalidEvalDefinition),
+            .description = try dupRequiredString(allocator, tool_object, "description", error.InvalidEvalDefinition),
             .parameters_json = parameters_json,
         });
     }
@@ -326,19 +356,60 @@ fn parseOptionalTools(
     return try allocator.dupe(ToolDefinition, items.items);
 }
 
+fn parseOptionalAgentConfig(
+    allocator: std.mem.Allocator,
+    object: std.json.ObjectMap,
+    field_name: []const u8,
+) !?AgentConfig {
+    const value = object.get(field_name) orelse return null;
+
+    const agent_object = switch (value) {
+        .object => |obj| obj,
+        else => return error.InvalidEvalDefinition,
+    };
+
+    const max_turns = try parseRequiredU32(agent_object, "max_turns");
+    if (max_turns == 0) return error.InvalidEvalDefinition;
+
+    const matcher_value = agent_object.get("final_matcher") orelse return error.InvalidEvalDefinition;
+    const final_matcher = matchers.parseMatcherConfig(allocator, matcher_value) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return error.InvalidEvalDefinition;
+    };
+
+    return .{
+        .max_turns = max_turns,
+        .final_matcher = final_matcher,
+        .required_tool_calls = try parseOptionalExpectedToolCalls(
+            allocator,
+            agent_object,
+            "required_tool_calls",
+            error.InvalidEvalDefinition,
+        ),
+    };
+}
+
 fn validateToolParametersJson(
     allocator: std.mem.Allocator,
     parameters_json: []const u8,
 ) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, parameters_json, .{}) catch |err| {
+    try validateJsonObjectString(allocator, parameters_json, error.InvalidEvalDefinition);
+}
+
+fn validateJsonObjectString(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    invalid_error: anyerror,
+) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch |err| {
         if (err == error.OutOfMemory) return err;
-        return error.InvalidEvalDefinition;
+        return invalid_error;
     };
     defer parsed.deinit();
 
     switch (parsed.value) {
         .object => {},
-        else => return error.InvalidEvalDefinition,
+        else => return invalid_error,
     }
 }
 
@@ -346,7 +417,44 @@ fn parseOptionalExpectedToolCalls(
     allocator: std.mem.Allocator,
     object: std.json.ObjectMap,
     field_name: []const u8,
+    invalid_error: anyerror,
 ) !?[]const ExpectedToolCall {
+    const value = object.get(field_name) orelse return null;
+
+    const array = switch (value) {
+        .array => |array| array,
+        else => return invalid_error,
+    };
+    if (array.items.len == 0) return invalid_error;
+
+    var items = std.ArrayList(ExpectedToolCall){};
+    defer items.deinit(allocator);
+
+    for (array.items) |item| {
+        const call_object = switch (item) {
+            .object => |obj| obj,
+            else => return invalid_error,
+        };
+
+        const arguments_json = try dupOptionalString(allocator, call_object, "arguments_json", invalid_error);
+        if (arguments_json) |json| {
+            try validateJsonObjectString(allocator, json, invalid_error);
+        }
+
+        try items.append(allocator, .{
+            .name = try dupRequiredString(allocator, call_object, "name", invalid_error),
+            .arguments_json = arguments_json,
+        });
+    }
+
+    return try allocator.dupe(ExpectedToolCall, items.items);
+}
+
+fn parseOptionalToolResults(
+    allocator: std.mem.Allocator,
+    object: std.json.ObjectMap,
+    field_name: []const u8,
+) !?[]const ToolResult {
     const value = object.get(field_name) orelse return null;
 
     const array = switch (value) {
@@ -355,22 +463,33 @@ fn parseOptionalExpectedToolCalls(
     };
     if (array.items.len == 0) return error.InvalidEvalCase;
 
-    var items = std.ArrayList(ExpectedToolCall){};
+    var items = std.ArrayList(ToolResult){};
     defer items.deinit(allocator);
 
     for (array.items) |item| {
-        const call_object = switch (item) {
+        const result_object = switch (item) {
             .object => |obj| obj,
             else => return error.InvalidEvalCase,
         };
 
+        const arguments_json = try dupOptionalString(
+            allocator,
+            result_object,
+            "arguments_json",
+            error.InvalidEvalCase,
+        );
+        if (arguments_json) |json| {
+            try validateJsonObjectString(allocator, json, error.InvalidEvalCase);
+        }
+
         try items.append(allocator, .{
-            .name = try dupRequiredString(allocator, call_object, "name"),
-            .arguments_json = try dupOptionalString(allocator, call_object, "arguments_json"),
+            .name = try dupRequiredString(allocator, result_object, "name", error.InvalidEvalCase),
+            .arguments_json = arguments_json,
+            .result = try dupRequiredString(allocator, result_object, "result", error.InvalidEvalCase),
         });
     }
 
-    return try allocator.dupe(ExpectedToolCall, items.items);
+    return try allocator.dupe(ToolResult, items.items);
 }
 
 fn parseOptionalAttachments(
@@ -394,11 +513,11 @@ fn parseOptionalAttachments(
             else => return error.InvalidEvalCase,
         };
 
-        const path = try dupRequiredString(allocator, attachment_object, "path");
+        const path = try dupRequiredString(allocator, attachment_object, "path", error.InvalidEvalCase);
         try validateAttachmentPath(path);
         const kind = try parseAttachmentKind(attachment_object);
 
-        const mime_type = try dupOptionalString(allocator, attachment_object, "mime_type");
+        const mime_type = try dupOptionalString(allocator, attachment_object, "mime_type", error.InvalidEvalCase);
         const resolved_mime_type = mime_type orelse inferAttachmentMimeType(path);
         if (resolved_mime_type == null) {
             return error.UnsupportedAttachmentType;
@@ -409,7 +528,7 @@ fn parseOptionalAttachments(
             .kind = kind,
             .path = path,
             .mime_type = mime_type,
-            .label = try dupOptionalString(allocator, attachment_object, "label"),
+            .label = try dupOptionalString(allocator, attachment_object, "label", error.InvalidEvalCase),
         });
     }
 
@@ -584,14 +703,15 @@ fn dupRequiredString(
     allocator: std.mem.Allocator,
     object: std.json.ObjectMap,
     field_name: []const u8,
+    invalid_error: anyerror,
 ) ![]const u8 {
-    const value = object.get(field_name) orelse return error.InvalidEvalDefinition;
+    const value = object.get(field_name) orelse return invalid_error;
     const text = switch (value) {
         .string => |text| text,
-        else => return error.InvalidEvalDefinition,
+        else => return invalid_error,
     };
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
-    if (trimmed.len == 0) return error.InvalidEvalDefinition;
+    if (trimmed.len == 0) return invalid_error;
     return allocator.dupe(u8, trimmed);
 }
 
@@ -599,11 +719,12 @@ fn dupOptionalString(
     allocator: std.mem.Allocator,
     object: std.json.ObjectMap,
     field_name: []const u8,
+    invalid_error: anyerror,
 ) !?[]const u8 {
     const value = object.get(field_name) orelse return null;
     const text = switch (value) {
         .string => |text| text,
-        else => return error.InvalidEvalCase,
+        else => return invalid_error,
     };
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
     if (trimmed.len == 0) return null;
@@ -1016,8 +1137,9 @@ test "example eval registry loads definitions and datasets" {
     );
     defer loaded.deinit();
 
-    try std.testing.expectEqual(@as(usize, 6), loaded.items.len);
+    try std.testing.expectEqual(@as(usize, 7), loaded.items.len);
 
+    var saw_agent = false;
     var saw_smoke = false;
     var saw_quality = false;
     var saw_structured_output = false;
@@ -1051,6 +1173,12 @@ test "example eval registry loads definitions and datasets" {
             saw_multimodal_image = true;
             try std.testing.expect(definition.matcher == .includes);
         }
+        if (std.mem.eql(u8, definition.id, "agent.weather_lookup")) {
+            saw_agent = true;
+            try std.testing.expect(definition.agent != null);
+            try std.testing.expectEqual(@as(u32, 3), definition.agent.?.max_turns);
+            try std.testing.expect(definition.agent.?.final_matcher == .includes);
+        }
 
         var cases = try loadRegistryEvalCases(
             std.testing.allocator,
@@ -1064,12 +1192,13 @@ test "example eval registry loads definitions and datasets" {
         }
     }
 
+    try std.testing.expect(saw_agent);
     try std.testing.expect(saw_smoke);
     try std.testing.expect(saw_quality);
     try std.testing.expect(saw_structured_output);
     try std.testing.expect(saw_multimodal_text);
     try std.testing.expect(saw_multimodal_image);
-    try std.testing.expectEqual(@as(usize, 9), total_cases);
+    try std.testing.expectEqual(@as(usize, 10), total_cases);
 }
 
 test "parseEvalDefinition supports tool definitions" {
@@ -1116,6 +1245,129 @@ test "parseEvalDefinition supports tool definitions" {
 
     try std.testing.expectEqual(@as(usize, 1), tools.len);
     try std.testing.expectEqualStrings("search_web", tools[0].name);
+}
+
+test "parseEvalDefinition supports agent config" {
+    const json =
+        \\{
+        \\  "id": "agent.weather_lookup",
+        \\  "group": "agent",
+        \\  "description": "agent eval",
+        \\  "dataset_path": "data/agent/weather_lookup/test.jsonl",
+        \\  "split": "test",
+        \\  "tools": [
+        \\    {
+        \\      "name": "lookup_weather",
+        \\      "description": "Look up weather by city",
+        \\      "parameters_json": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+        \\    }
+        \\  ],
+        \\  "matcher": { "kind": "includes" },
+        \\  "agent": {
+        \\    "max_turns": 3,
+        \\    "final_matcher": {
+        \\      "kind": "includes",
+        \\      "case_sensitive": false,
+        \\      "trim_whitespace": true
+        \\    },
+        \\    "required_tool_calls": [
+        \\      {
+        \\        "name": "lookup_weather",
+        \\        "arguments_json": "{\"city\":\"Melbourne\"}"
+        \\      }
+        \\    ]
+        \\  },
+        \\  "default_run_count": 1
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    const parsed = try parseEvalDefinition(arena.allocator(), parsed_json.value);
+
+    try std.testing.expect(parsed.agent != null);
+    try std.testing.expectEqual(@as(u32, 3), parsed.agent.?.max_turns);
+    try std.testing.expect(parsed.agent.?.final_matcher == .includes);
+    try std.testing.expectEqual(@as(usize, 1), parsed.agent.?.required_tool_calls.?.len);
+    try std.testing.expectEqualStrings("lookup_weather", parsed.agent.?.required_tool_calls.?[0].name);
+}
+
+test "parseEvalDefinition rejects agent config without tools" {
+    const json =
+        \\{
+        \\  "id": "agent.weather_lookup",
+        \\  "group": "agent",
+        \\  "description": "agent eval",
+        \\  "dataset_path": "data/agent/weather_lookup/test.jsonl",
+        \\  "split": "test",
+        \\  "matcher": { "kind": "includes" },
+        \\  "agent": {
+        \\    "max_turns": 3,
+        \\    "final_matcher": { "kind": "includes" }
+        \\  },
+        \\  "default_run_count": 1
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalDefinition,
+        parseEvalDefinition(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalDefinition rejects agent config with empty tools" {
+    const json =
+        \\{
+        \\  "id": "agent.weather_lookup",
+        \\  "group": "agent",
+        \\  "description": "agent eval",
+        \\  "dataset_path": "data/agent/weather_lookup/test.jsonl",
+        \\  "split": "test",
+        \\  "tools": [],
+        \\  "matcher": { "kind": "includes" },
+        \\  "agent": {
+        \\    "max_turns": 3,
+        \\    "final_matcher": { "kind": "includes" }
+        \\  },
+        \\  "default_run_count": 1
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalDefinition,
+        parseEvalDefinition(arena.allocator(), parsed_json.value),
+    );
 }
 
 test "parseEvalDefinition rejects malformed tool parameters json" {
@@ -1234,12 +1486,329 @@ test "parseEvalCase supports expected tool calls" {
     try std.testing.expectEqualStrings("search_web", calls[0].name);
 }
 
+test "parseEvalCase rejects invalid case id as invalid case" {
+    const json =
+        \\{
+        \\  "id": 123,
+        \\  "input": "Search weather"
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalCase,
+        parseEvalCase(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalCase rejects invalid case input as invalid case" {
+    const json =
+        \\{
+        \\  "id": "case-1",
+        \\  "input": 123
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalCase,
+        parseEvalCase(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalCase rejects invalid expected tool call name as invalid case" {
+    const json =
+        \\{
+        \\  "id": "case-1",
+        \\  "input": "Search weather",
+        \\  "expected_tool_calls": [
+        \\    {
+        \\      "name": 123
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalCase,
+        parseEvalCase(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalCase supports tool results" {
+    const json =
+        \\{
+        \\  "id": "case-1",
+        \\  "input": "Use the weather tool.",
+        \\  "tool_results": [
+        \\    {
+        \\      "name": "lookup_weather",
+        \\      "arguments_json": "{\"city\":\"Melbourne\"}",
+        \\      "result": "{\"city\":\"Melbourne\",\"temperature\":\"18C\"}"
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    const parsed = try parseEvalCase(arena.allocator(), parsed_json.value);
+    try std.testing.expect(parsed.tool_results != null);
+    try std.testing.expectEqual(@as(usize, 1), parsed.tool_results.?.len);
+    try std.testing.expectEqualStrings("lookup_weather", parsed.tool_results.?[0].name);
+}
+
+test "parseEvalCase rejects invalid tool result value as invalid case" {
+    const json =
+        \\{
+        \\  "id": "case-1",
+        \\  "input": "Use the weather tool.",
+        \\  "tool_results": [
+        \\    {
+        \\      "name": "lookup_weather",
+        \\      "result": 18
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalCase,
+        parseEvalCase(arena.allocator(), parsed_json.value),
+    );
+}
+
 test "parseEvalCase rejects empty expected tool calls" {
     const json =
         \\{
         \\  "id": "case-1",
         \\  "input": "Search weather",
         \\  "expected_tool_calls": []
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalCase,
+        parseEvalCase(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalCase rejects malformed expected tool call arguments json" {
+    const json =
+        \\{
+        \\  "id": "case-1",
+        \\  "input": "Search weather",
+        \\  "expected_tool_calls": [
+        \\    {
+        \\      "name": "search_web",
+        \\      "arguments_json": "{invalid json}"
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalCase,
+        parseEvalCase(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalCase rejects non-object expected tool call arguments json" {
+    const json =
+        \\{
+        \\  "id": "case-1",
+        \\  "input": "Search weather",
+        \\  "expected_tool_calls": [
+        \\    {
+        \\      "name": "search_web",
+        \\      "arguments_json": "[]"
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalCase,
+        parseEvalCase(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalDefinition rejects malformed required tool call arguments json" {
+    const json =
+        \\{
+        \\  "id": "agent.weather_lookup",
+        \\  "group": "agent",
+        \\  "description": "agent eval",
+        \\  "dataset_path": "data/agent/weather_lookup/test.jsonl",
+        \\  "split": "test",
+        \\  "matcher": { "kind": "includes" },
+        \\  "agent": {
+        \\    "max_turns": 3,
+        \\    "final_matcher": { "kind": "includes" },
+        \\    "required_tool_calls": [
+        \\      {
+        \\        "name": "lookup_weather",
+        \\        "arguments_json": "{invalid json}"
+        \\      }
+        \\    ]
+        \\  },
+        \\  "default_run_count": 1
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalDefinition,
+        parseEvalDefinition(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalDefinition rejects non-string required tool call arguments json as invalid definition" {
+    const json =
+        \\{
+        \\  "id": "agent.weather_lookup",
+        \\  "group": "agent",
+        \\  "description": "agent eval",
+        \\  "dataset_path": "data/agent/weather_lookup/test.jsonl",
+        \\  "split": "test",
+        \\  "matcher": { "kind": "includes" },
+        \\  "agent": {
+        \\    "max_turns": 3,
+        \\    "final_matcher": { "kind": "includes" },
+        \\    "required_tool_calls": [
+        \\      {
+        \\        "name": "lookup_weather",
+        \\        "arguments_json": 123
+        \\      }
+        \\    ]
+        \\  },
+        \\  "default_run_count": 1
+        \\}
+    ;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var parsed_json = try std.json.parseFromSlice(
+        std.json.Value,
+        arena.allocator(),
+        json,
+        .{},
+    );
+    defer parsed_json.deinit();
+
+    try std.testing.expectError(
+        error.InvalidEvalDefinition,
+        parseEvalDefinition(arena.allocator(), parsed_json.value),
+    );
+}
+
+test "parseEvalCase rejects invalid tool result arguments json" {
+    const json =
+        \\{
+        \\  "id": "case-1",
+        \\  "input": "Use the weather tool.",
+        \\  "tool_results": [
+        \\    {
+        \\      "name": "lookup_weather",
+        \\      "arguments_json": "{invalid json}",
+        \\      "result": "18C"
+        \\    }
+        \\  ]
         \\}
     ;
 

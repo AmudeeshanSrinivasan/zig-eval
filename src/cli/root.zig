@@ -30,6 +30,7 @@ pub const CliOptions = struct {
 
 pub const Dependencies = struct {
     service_caller: runner.ServiceCaller = defaultServiceCaller,
+    tool_executor: runner.ToolExecutor = runner.defaultToolExecutor,
 };
 
 pub fn run(
@@ -169,6 +170,7 @@ fn runRegistryEvals(
         .progress_writer = writer,
         .service_caller = dependencies.service_caller,
         .matcher_evaluator = evaluateMatcher,
+        .tool_executor = dependencies.tool_executor,
     });
     defer run_result.deinit();
 
@@ -331,6 +333,7 @@ test "runWithDependencies lists example registry" {
     try std.testing.expect(std.mem.indexOf(u8, text, "services") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "local-product") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "smoke.reply_ok") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "agent.weather_lookup") != null);
 }
 
 test "runWithDependencies runs example eval with fake service" {
@@ -362,6 +365,71 @@ test "runWithDependencies runs example eval with fake service" {
     const stats = evals[0].object.get("stats").?.object;
     try std.testing.expectEqual(@as(i64, 2), stats.get("counts").?.object.get("total_runs").?.integer);
     try std.testing.expectEqual(@as(i64, 2), stats.get("counts").?.object.get("passed").?.integer);
+}
+
+test "runWithDependencies runs example agent eval with fake service" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+
+    try runWithDependencies(
+        std.testing.allocator,
+        &.{
+            "run",
+            "--registry",
+            "examples/registry",
+            "--service",
+            "local-product",
+            "--eval",
+            "agent.weather_lookup",
+            "--format",
+            "json",
+        },
+        &out.writer,
+        .{ .service_caller = fakeAgentServiceCaller },
+    );
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+
+    const evals = parsed.value.object.get("evals").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), evals.len);
+    try std.testing.expectEqualStrings("agent.weather_lookup", evals[0].object.get("eval_id").?.string);
+    const stats = evals[0].object.get("stats").?.object;
+    try std.testing.expectEqual(@as(i64, 1), stats.get("counts").?.object.get("total_runs").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), stats.get("counts").?.object.get("passed").?.integer);
+}
+
+test "runWithDependencies forwards custom tool executor" {
+    var out = std.Io.Writer.Allocating.init(std.testing.allocator);
+    defer out.deinit();
+
+    try runWithDependencies(
+        std.testing.allocator,
+        &.{
+            "run",
+            "--registry",
+            "examples/registry",
+            "--service",
+            "local-product",
+            "--eval",
+            "agent.weather_lookup",
+            "--format",
+            "json",
+        },
+        &out.writer,
+        .{
+            .service_caller = fakeAgentCustomToolServiceCaller,
+            .tool_executor = fakeCliCustomToolExecutor,
+        },
+    );
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+
+    const evals = parsed.value.object.get("evals").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), evals.len);
+    const stats = evals[0].object.get("stats").?.object;
+    try std.testing.expectEqual(@as(i64, 1), stats.get("counts").?.object.get("passed").?.integer);
 }
 
 test "runWithDependencies forwards judge service override" {
@@ -417,5 +485,88 @@ fn fakeServiceCaller(
             .model = try allocator.dupe(u8, service.default_model),
             .status_code = 200,
         },
+    };
+}
+
+fn fakeAgentServiceCaller(
+    allocator: std.mem.Allocator,
+    service: services.ServiceConfig,
+    input: services.ChatCallInput,
+) anyerror!services.ChatCallResult {
+    _ = service;
+    const messages = input.messages orelse return error.ExpectedMessages;
+    if (messages.len == 1) {
+        const calls = try allocator.alloc(services.ToolCall, 1);
+        calls[0] = .{
+            .id = try allocator.dupe(u8, "call_1"),
+            .name = try allocator.dupe(u8, "lookup_weather"),
+            .arguments_json = try allocator.dupe(u8, "{\"city\":\"Melbourne\"}"),
+        };
+        return .{
+            .success = .{
+                .content = try allocator.dupe(u8, ""),
+                .model = try allocator.dupe(u8, "local-eval-model"),
+                .status_code = 200,
+                .tool_calls = calls,
+            },
+        };
+    }
+    if (messages.len == 3) {
+        return .{
+            .success = .{
+                .content = try allocator.dupe(u8, "Melbourne is 18C and sunny."),
+                .model = try allocator.dupe(u8, "local-eval-model"),
+                .status_code = 200,
+            },
+        };
+    }
+    return error.UnexpectedAgentTurn;
+}
+
+fn fakeAgentCustomToolServiceCaller(
+    allocator: std.mem.Allocator,
+    service: services.ServiceConfig,
+    input: services.ChatCallInput,
+) anyerror!services.ChatCallResult {
+    _ = service;
+    const messages = input.messages orelse return error.ExpectedMessages;
+    if (messages.len == 1) {
+        const calls = try allocator.alloc(services.ToolCall, 1);
+        calls[0] = .{
+            .id = try allocator.dupe(u8, "call_1"),
+            .name = try allocator.dupe(u8, "lookup_weather"),
+            .arguments_json = try allocator.dupe(u8, "{\"city\":\"Melbourne\"}"),
+        };
+        return .{
+            .success = .{
+                .content = try allocator.dupe(u8, ""),
+                .model = try allocator.dupe(u8, "local-eval-model"),
+                .status_code = 200,
+                .tool_calls = calls,
+            },
+        };
+    }
+    if (messages.len == 3) {
+        if (std.mem.indexOf(u8, messages[2].content, "custom-source") == null) {
+            return error.ExpectedCustomToolResult;
+        }
+        return .{
+            .success = .{
+                .content = try allocator.dupe(u8, "Custom tool result says 18 degrees."),
+                .model = try allocator.dupe(u8, "local-eval-model"),
+                .status_code = 200,
+            },
+        };
+    }
+    return error.UnexpectedAgentTurn;
+}
+
+fn fakeCliCustomToolExecutor(
+    allocator: std.mem.Allocator,
+    input: runner.ToolExecutionInput,
+) anyerror!runner.ToolExecutionResult {
+    _ = input;
+    return .{
+        .content = try allocator.dupe(u8, "{\"temperature\":\"18\",\"source\":\"custom-source\"}"),
     };
 }

@@ -1,0 +1,1 @@
+{"id":"case-1","input":"Use the lookup_weather tool to get the weather in Melbourne, then answer with the temperature.","ideal":"18","tool_results":[{"name":"lookup_weather","arguments_json":"{\"city\":\"Melbourne\"}","result":"{\"city\":\"Melbourne\",\"temperature\":\"18C\",\"summary\":\"sunny\"}"}]}

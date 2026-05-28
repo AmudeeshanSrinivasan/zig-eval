@@ -1,0 +1,37 @@
+{
+  "id": "agent.weather_lookup",
+  "group": "agent",
+  "description": "Checks that an agent calls lookup_weather and uses the tool result in its final answer.",
+  "dataset_path": "data/agent/weather_lookup/test.jsonl",
+  "split": "test",
+  "tools": [
+    {
+      "name": "lookup_weather",
+      "description": "Look up the current weather for a city.",
+      "parameters_json": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+    }
+  ],
+  "matcher": {
+    "kind": "includes",
+    "case_sensitive": false,
+    "trim_whitespace": true
+  },
+  "agent": {
+    "max_turns": 3,
+    "final_matcher": {
+      "kind": "includes",
+      "case_sensitive": false,
+      "trim_whitespace": true
+    },
+    "required_tool_calls": [
+      {
+        "name": "lookup_weather",
+        "arguments_json": "{\"city\":\"Melbourne\"}"
+      }
+    ]
+  },
+  "default_run_count": 1,
+  "service_allowlist": [
+    "local-product"
+  ]
+}

@@ -2,8 +2,9 @@
 
 `zig_eval` is a registry-driven eval tool and library. It supports
 deterministic matchers, model-graded checks, single-turn tool-calling evals,
-file-backed multimodal evals, OpenAI-compatible chat-completions services, CLI
-execution, and text or JSON report output.
+multi-turn agent tool execution with deterministic mock tools, file-backed
+multimodal evals, OpenAI-compatible chat-completions services, CLI execution,
+and text or JSON report output.
 
 ## Flow
 
@@ -83,7 +84,8 @@ case with an input prompt and optional expected value.
 ```
 
 `exact_match` and `includes` use `ideal`. `json_fields` checks the service
-output for configured root-level JSON fields.
+output for configured root-level JSON fields and accepts common fenced JSON
+responses.
 
 ## 4. Add File Attachments
 
@@ -92,8 +94,8 @@ renders images as OpenAI-compatible image content blocks and appends text-like
 files as labeled context.
 
 ```jsonl
-{"id":"case-1","input":"Summarize the attached product changelog.","ideal":"Mentions retry support and parallel execution.","attachments":[{"kind":"file","path":"assets/changelogs/release.md","mime_type":"text/markdown","label":"release notes"}]}
-{"id":"case-2","input":"What object is shown?","ideal":"red mug","attachments":[{"kind":"image","path":"assets/images/red_mug.png","mime_type":"image/png","label":"reference image"}]}
+{"id":"case-1","input":"Summarize the attached product changelog.","ideal":"retry metadata","attachments":[{"kind":"file","path":"assets/changelogs/release.md","mime_type":"text/markdown","label":"release notes"}]}
+{"id":"case-2","input":"What object is shown?","ideal":"mug","attachments":[{"kind":"image","path":"assets/images/red_mug.png","mime_type":"image/png","label":"reference image"}]}
 ```
 
 Built-in rendering supports PNG, JPEG, WebP, and UTF-8 text-like files such as
@@ -154,8 +156,9 @@ allowlist.
 ## 6. Configure Tool-Calling Evals
 
 Use `tool_call` to validate that a product selects the expected OpenAI-style
-tool and sends the expected root-level argument values. The eval definition
-provides tool schemas:
+tool. Dataset cases can also require root-level argument values, but exact
+argument strings are often too brittle for live-provider smoke tests. The eval
+definition provides tool schemas:
 
 ```json
 {
@@ -182,14 +185,73 @@ provides tool schemas:
 Dataset cases provide the expected tool calls:
 
 ```jsonl
-{"id":"case-1","input":"Search the web for the weather in Melbourne.","expected_tool_calls":[{"name":"search_web","arguments_json":"{\"query\":\"weather melbourne\"}"}]}
+{"id":"case-1","input":"Search the web for the weather in Melbourne.","expected_tool_calls":[{"name":"search_web"}]}
 ```
 
 Extra actual tool calls and extra actual argument fields are allowed, but every
 expected tool call must be present and every expected root-level argument value
 must match exactly.
 
-## 7. Run From The CLI
+## 7. Configure Agent Tool-Execution Evals
+
+Use `agent` when the model must call a tool, receive a tool result, and then
+produce a final answer. The eval definition still keeps a top-level `matcher`
+for schema compatibility, but the agent path uses `agent.final_matcher` to
+score the final answer.
+
+```json
+{
+  "id": "agent.weather_lookup",
+  "group": "agent",
+  "description": "Checks that the agent calls lookup_weather and uses the tool result.",
+  "dataset_path": "data/agent/weather_lookup/test.jsonl",
+  "split": "test",
+  "tools": [
+    {
+      "name": "lookup_weather",
+      "description": "Look up the current weather for a city.",
+      "parameters_json": "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}"
+    }
+  ],
+  "matcher": {
+    "kind": "includes",
+    "case_sensitive": false,
+    "trim_whitespace": true
+  },
+  "agent": {
+    "max_turns": 3,
+    "final_matcher": {
+      "kind": "includes",
+      "case_sensitive": false,
+      "trim_whitespace": true
+    },
+    "required_tool_calls": [
+      {
+        "name": "lookup_weather",
+        "arguments_json": "{\"city\":\"Melbourne\"}"
+      }
+    ]
+  },
+  "default_run_count": 1,
+  "service_allowlist": ["local-product"]
+}
+```
+
+Dataset cases provide deterministic mock tool results:
+
+```jsonl
+{"id":"case-1","input":"Use the lookup_weather tool to get the weather in Melbourne, then answer with the temperature.","ideal":"18","tool_results":[{"name":"lookup_weather","arguments_json":"{\"city\":\"Melbourne\"}","result":"{\"city\":\"Melbourne\",\"temperature\":\"18C\",\"summary\":\"sunny\"}"}]}
+```
+
+The default V5 path executes mock tools only. If a client needs real external
+tool execution, they should provide a custom `runner.ToolExecutor`.
+
+Retry-aware custom service callers should return
+`services.ChatCallResult.failure` for failed requests so `status_code`,
+`attempt_count`, and `retried` stay available in reports. Throwing from a
+service caller is reserved for fatal adapter errors.
+
+## 8. Run From The CLI
 
 List services and evals:
 
@@ -219,6 +281,12 @@ Run a tool-calling eval:
 
 ```sh
 zig build run -- run --registry examples/registry --service local-product --eval tools.search_web
+```
+
+Run a multi-turn agent eval:
+
+```sh
+zig build run -- run --registry examples/registry --service local-product --eval agent.weather_lookup
 ```
 
 Run a multimodal file eval:
@@ -252,7 +320,7 @@ with OpenAI-style chat completions.
 Text output prints progress lines during parallel runs. JSON output suppresses
 progress so stdout remains machine-readable.
 
-## 8. Wire The Library From Zig
+## 9. Wire The Library From Zig
 
 The CLI is the easiest path, but library users can still call the same modules
 directly.

@@ -40,12 +40,27 @@ pub const ChatCallInput = struct {
     prompt: []const u8,
     system_prompt_override: ?[]const u8 = null,
     model_override: ?[]const u8 = null,
+    messages: ?[]const ChatMessage = null,
     tools: ?[]const registry.ToolDefinition = null,
     attachments: ?[]const registry.Attachment = null,
     attachment_dir: ?std.fs.Dir = null,
 };
 
+pub const ChatMessageRole = enum {
+    user,
+    assistant,
+    tool,
+};
+
+pub const ChatMessage = struct {
+    role: ChatMessageRole,
+    content: []const u8,
+    tool_calls: ?[]const ToolCall = null,
+    tool_call_id: ?[]const u8 = null,
+};
+
 pub const ToolCall = struct {
+    id: ?[]const u8 = null,
     name: []const u8,
     arguments_json: []const u8,
 };
@@ -211,6 +226,7 @@ pub fn callChatCompletionResult(
         input.tools,
         input.attachment_dir,
         input.attachments,
+        input.messages,
     ) catch |err| {
         if (err == error.OutOfMemory) return err;
         return try failureResultFromError(allocator, err, .invalid_request, null, 1, false, model_name);
@@ -402,6 +418,7 @@ fn failureKindFromError(err: anyerror) ChatCallFailureKind {
         error.InvalidAttachmentMimeType,
         error.UnsupportedAttachmentType,
         error.MissingAttachmentRoot,
+        error.MissingAttachmentUserMessage,
         error.InvalidAttachmentText,
         error.FileNotFound,
         => .invalid_request,
@@ -603,6 +620,7 @@ fn renderChatPayloadJsonAlloc(
     tools: ?[]const registry.ToolDefinition,
     attachment_dir: ?std.fs.Dir,
     attachments: ?[]const registry.Attachment,
+    messages: ?[]const ChatMessage,
 ) ![]u8 {
     var out = std.Io.Writer.Allocating.init(allocator);
     errdefer out.deinit();
@@ -623,7 +641,17 @@ fn renderChatPayloadJsonAlloc(
     if (system_prompt) |value| {
         try writeMessageObject(&json_writer, "system", value);
     }
-    try writeUserMessageObject(&json_writer, allocator, attachment_dir, prompt, attachments);
+    if (messages) |message_list| {
+        try writeChatMessages(
+            &json_writer,
+            allocator,
+            attachment_dir,
+            attachments,
+            message_list,
+        );
+    } else {
+        try writeUserMessageObject(&json_writer, allocator, attachment_dir, prompt, attachments);
+    }
     try json_writer.endArray();
 
     if (tools) |tool_list| {
@@ -679,6 +707,37 @@ fn renderChatPayloadJsonAlloc(
     return try out.toOwnedSlice();
 }
 
+fn hasAttachments(attachments: ?[]const registry.Attachment) bool {
+    return if (attachments) |items| items.len > 0 else false;
+}
+
+fn writeChatMessages(
+    json_writer: *std.json.Stringify,
+    allocator: std.mem.Allocator,
+    attachment_dir: ?std.fs.Dir,
+    attachments: ?[]const registry.Attachment,
+    messages: []const ChatMessage,
+) !void {
+    if (!hasAttachments(attachments)) {
+        for (messages) |message| {
+            try writeChatMessageObject(json_writer, message);
+        }
+        return;
+    }
+
+    var rendered_attachments = false;
+    for (messages) |message| {
+        if (!rendered_attachments and message.role == .user) {
+            try writeUserMessageObject(json_writer, allocator, attachment_dir, message.content, attachments);
+            rendered_attachments = true;
+        } else {
+            try writeChatMessageObject(json_writer, message);
+        }
+    }
+
+    if (!rendered_attachments) return error.MissingAttachmentUserMessage;
+}
+
 fn writeMessageObject(
     json_writer: *std.json.Stringify,
     role: []const u8,
@@ -690,6 +749,79 @@ fn writeMessageObject(
     try json_writer.objectField("content");
     try json_writer.write(content);
     try json_writer.endObject();
+}
+
+fn writeChatMessageObject(
+    json_writer: *std.json.Stringify,
+    message: ChatMessage,
+) !void {
+    try json_writer.beginObject();
+    try json_writer.objectField("role");
+    switch (message.role) {
+        .user => try json_writer.write("user"),
+        .assistant => try json_writer.write("assistant"),
+        .tool => try json_writer.write("tool"),
+    }
+
+    if (message.role == .tool) {
+        try json_writer.objectField("tool_call_id");
+        try json_writer.write(message.tool_call_id orelse return error.MissingToolCallId);
+    }
+
+    if (message.role == .assistant) {
+        if (message.tool_calls) |tool_calls| {
+            if (tool_calls.len > 0) {
+                try json_writer.objectField("content");
+                if (message.content.len == 0) {
+                    try json_writer.write(@as(?[]const u8, null));
+                } else {
+                    try json_writer.write(message.content);
+                }
+                try json_writer.objectField("tool_calls");
+                try writeToolCallsJson(json_writer, tool_calls);
+                try json_writer.endObject();
+                return;
+            }
+        }
+    }
+
+    try json_writer.objectField("content");
+    try json_writer.write(message.content);
+
+    try json_writer.endObject();
+}
+
+fn writeToolCallsJson(
+    json_writer: *std.json.Stringify,
+    tool_calls: []const ToolCall,
+) !void {
+    try json_writer.beginArray();
+    for (tool_calls, 0..) |tool_call, index| {
+        try json_writer.beginObject();
+
+        try json_writer.objectField("id");
+        if (tool_call.id) |id| {
+            try json_writer.write(id);
+        } else {
+            var id_buffer: [32]u8 = undefined;
+            const fallback_id = try std.fmt.bufPrint(&id_buffer, "call_{d}", .{index});
+            try json_writer.write(fallback_id);
+        }
+
+        try json_writer.objectField("type");
+        try json_writer.write("function");
+
+        try json_writer.objectField("function");
+        try json_writer.beginObject();
+        try json_writer.objectField("name");
+        try json_writer.write(tool_call.name);
+        try json_writer.objectField("arguments");
+        try json_writer.write(tool_call.arguments_json);
+        try json_writer.endObject();
+
+        try json_writer.endObject();
+    }
+    try json_writer.endArray();
 }
 
 fn writeUserMessageObject(
@@ -900,6 +1032,14 @@ fn parseToolCalls(
             else => return error.MalformedSuccessPayload,
         };
 
+        const id = if (entry_object.get("id")) |id_value|
+            switch (id_value) {
+                .string => |value| value,
+                else => return error.MalformedSuccessPayload,
+            }
+        else
+            null;
+
         const name = switch (function_object.get("name") orelse
             return error.MalformedSuccessPayload) {
             .string => |value| value,
@@ -913,6 +1053,7 @@ fn parseToolCalls(
         };
 
         try items.append(allocator, .{
+            .id = if (id) |value| try allocator.dupe(u8, value) else null,
             .name = try allocator.dupe(u8, name),
             .arguments_json = try allocator.dupe(u8, arguments_json),
         });
@@ -928,6 +1069,7 @@ fn freeToolCalls(allocator: std.mem.Allocator, calls: []const ToolCall) void {
 
 fn freeToolCallItems(allocator: std.mem.Allocator, calls: []const ToolCall) void {
     for (calls) |call| {
+        if (call.id) |id| allocator.free(id);
         allocator.free(call.name);
         allocator.free(call.arguments_json);
     }
@@ -1390,6 +1532,7 @@ test "renderChatPayloadJsonAlloc includes messages stream and provider" {
         null,
         null,
         null,
+        null,
     );
     defer std.testing.allocator.free(payload);
 
@@ -1405,6 +1548,203 @@ test "renderChatPayloadJsonAlloc includes messages stream and provider" {
     try std.testing.expectEqual(@as(usize, 2), messages.len);
     try std.testing.expectEqualStrings("system", messages[0].object.get("role").?.string);
     try std.testing.expectEqualStrings("user", messages[1].object.get("role").?.string);
+}
+
+test "renderChatPayloadJsonAlloc renders explicit multi-turn messages" {
+    const tool_calls = [_]ToolCall{
+        .{
+            .id = "call_1",
+            .name = "lookup_weather",
+            .arguments_json = "{\"city\":\"Melbourne\"}",
+        },
+    };
+    const messages = [_]ChatMessage{
+        .{
+            .role = .user,
+            .content = "Use the tool to look up the weather in Melbourne.",
+        },
+        .{
+            .role = .assistant,
+            .content = "",
+            .tool_calls = tool_calls[0..],
+        },
+        .{
+            .role = .tool,
+            .content = "{\"city\":\"Melbourne\",\"temperature\":\"18C\"}",
+            .tool_call_id = "call_1",
+        },
+    };
+
+    const payload = try renderChatPayloadJsonAlloc(
+        std.testing.allocator,
+        "gpt-4.1-mini",
+        "ignored prompt",
+        "Follow instructions exactly.",
+        null,
+        null,
+        null,
+        null,
+        messages[0..],
+    );
+    defer std.testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+    defer parsed.deinit();
+
+    const rendered_messages = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), rendered_messages.len);
+    try std.testing.expectEqualStrings("system", rendered_messages[0].object.get("role").?.string);
+    try std.testing.expectEqualStrings("user", rendered_messages[1].object.get("role").?.string);
+    try std.testing.expectEqualStrings(
+        "Use the tool to look up the weather in Melbourne.",
+        rendered_messages[1].object.get("content").?.string,
+    );
+    try std.testing.expectEqualStrings("assistant", rendered_messages[2].object.get("role").?.string);
+    try std.testing.expect(rendered_messages[2].object.get("content").? == .null);
+    try std.testing.expectEqualStrings("tool", rendered_messages[3].object.get("role").?.string);
+    try std.testing.expectEqualStrings("call_1", rendered_messages[3].object.get("tool_call_id").?.string);
+
+    const assistant_tool_calls = rendered_messages[2].object.get("tool_calls").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), assistant_tool_calls.len);
+    const assistant_tool_call = assistant_tool_calls[0].object;
+    try std.testing.expectEqualStrings("call_1", assistant_tool_call.get("id").?.string);
+    try std.testing.expectEqualStrings("function", assistant_tool_call.get("type").?.string);
+    const function = assistant_tool_call.get("function").?.object;
+    try std.testing.expectEqualStrings("lookup_weather", function.get("name").?.string);
+    try std.testing.expectEqualStrings("{\"city\":\"Melbourne\"}", function.get("arguments").?.string);
+}
+
+test "renderChatPayloadJsonAlloc keeps string content for normal assistant messages" {
+    const messages = [_]ChatMessage{
+        .{
+            .role = .user,
+            .content = "What is the result?",
+        },
+        .{
+            .role = .assistant,
+            .content = "The result is 18C.",
+        },
+    };
+
+    const payload = try renderChatPayloadJsonAlloc(
+        std.testing.allocator,
+        "gpt-4.1-mini",
+        "ignored prompt",
+        null,
+        null,
+        null,
+        null,
+        null,
+        messages[0..],
+    );
+    defer std.testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+    defer parsed.deinit();
+
+    const rendered_messages = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqualStrings(
+        "The result is 18C.",
+        rendered_messages[1].object.get("content").?.string,
+    );
+}
+
+test "renderChatPayloadJsonAlloc attaches files to first explicit user message" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("assets/changelogs");
+    try tmp.dir.writeFile(.{
+        .sub_path = "assets/changelogs/release.md",
+        .data = "Retry support and parallel execution shipped.\n",
+    });
+
+    const attachments = [_]registry.Attachment{
+        .{
+            .kind = .file,
+            .path = "assets/changelogs/release.md",
+            .mime_type = "text/markdown",
+            .label = "release notes",
+        },
+    };
+    const messages = [_]ChatMessage{
+        .{
+            .role = .user,
+            .content = "Summarize the attached changelog.",
+        },
+        .{
+            .role = .assistant,
+            .content = "I will inspect it.",
+        },
+    };
+
+    const payload = try renderChatPayloadJsonAlloc(
+        std.testing.allocator,
+        "gpt-4.1-mini",
+        "ignored prompt",
+        null,
+        null,
+        null,
+        tmp.dir,
+        attachments[0..],
+        messages[0..],
+    );
+    defer std.testing.allocator.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+    defer parsed.deinit();
+
+    const rendered_messages = parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), rendered_messages.len);
+    const user_content = rendered_messages[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), user_content.len);
+    const text = user_content[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, text, "release notes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Retry support") != null);
+    try std.testing.expectEqualStrings(
+        "I will inspect it.",
+        rendered_messages[1].object.get("content").?.string,
+    );
+}
+
+test "renderChatPayloadJsonAlloc rejects explicit attachments without user message" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.makePath("assets/changelogs");
+    try tmp.dir.writeFile(.{
+        .sub_path = "assets/changelogs/release.md",
+        .data = "Retry support and parallel execution shipped.\n",
+    });
+
+    const attachments = [_]registry.Attachment{
+        .{
+            .kind = .file,
+            .path = "assets/changelogs/release.md",
+            .mime_type = "text/markdown",
+        },
+    };
+    const messages = [_]ChatMessage{
+        .{
+            .role = .assistant,
+            .content = "No user message.",
+        },
+    };
+
+    try std.testing.expectError(
+        error.MissingAttachmentUserMessage,
+        renderChatPayloadJsonAlloc(
+            std.testing.allocator,
+            "gpt-4.1-mini",
+            "ignored prompt",
+            null,
+            null,
+            null,
+            tmp.dir,
+            attachments[0..],
+            messages[0..],
+        ),
+    );
 }
 
 test "parseChatCompletionResponse parses valid success body" {
@@ -1512,6 +1852,7 @@ test "renderChatPayloadJsonAlloc includes tools" {
         tools[0..],
         null,
         null,
+        null,
     );
     defer std.testing.allocator.free(payload);
 
@@ -1572,6 +1913,7 @@ test "renderChatPayloadJsonAlloc includes image attachments" {
         null,
         tmp.dir,
         attachments[0..],
+        null,
     );
     defer std.testing.allocator.free(payload);
 
@@ -1615,6 +1957,7 @@ test "renderChatPayloadJsonAlloc appends text attachments" {
         null,
         tmp.dir,
         attachments[0..],
+        null,
     );
     defer std.testing.allocator.free(payload);
 
@@ -1658,6 +2001,7 @@ test "renderChatPayloadJsonAlloc rejects unsupported binary attachments" {
             null,
             tmp.dir,
             attachments[0..],
+            null,
         ),
     );
 }
@@ -1685,6 +2029,7 @@ test "renderChatPayloadJsonAlloc rejects unsafe manual attachment paths" {
             null,
             tmp.dir,
             attachments[0..],
+            null,
         ),
     );
 }
@@ -1718,6 +2063,7 @@ test "renderChatPayloadJsonAlloc rejects file attachments with image mime types"
             null,
             tmp.dir,
             attachments[0..],
+            null,
         ),
     );
 }
@@ -1757,6 +2103,7 @@ test "renderChatPayloadJsonAlloc rejects attachment symlink escaping root" {
             null,
             registry_dir,
             attachments[0..],
+            null,
         ),
     );
 }
@@ -1794,6 +2141,7 @@ test "renderChatPayloadJsonAlloc allows attachment symlink inside root" {
         null,
         registry_dir,
         attachments[0..],
+        null,
     );
     defer std.testing.allocator.free(payload);
 
@@ -1809,6 +2157,7 @@ test "parseChatCompletionResponse parses tool calls" {
         \\        "content": null,
         \\        "tool_calls": [
         \\          {
+        \\            "id": "call_1",
         \\            "function": {
         \\              "name": "search_web",
         \\              "arguments": "{\"query\":\"weather melbourne\"}"
@@ -1835,6 +2184,10 @@ test "parseChatCompletionResponse parses tool calls" {
 
     try std.testing.expectEqual(@as(usize, 1), calls.len);
 
+    try std.testing.expectEqualStrings(
+        "call_1",
+        calls[0].id.?,
+    );
     try std.testing.expectEqualStrings(
         "search_web",
         calls[0].name,

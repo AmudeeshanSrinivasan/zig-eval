@@ -200,7 +200,8 @@ fn evaluateJsonFields(
     config: JsonFieldsMatcherConfig,
     output: []const u8,
 ) !MatchOutcome {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, output, .{}) catch |err| {
+    const json_text = extractJsonCandidate(output) orelse return failed("invalid json output");
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch |err| {
         if (err == error.OutOfMemory) return err;
         return failed("invalid json output");
     };
@@ -215,6 +216,28 @@ fn evaluateJsonFields(
         if (object.get(field) == null) return failed("missing required json field");
     }
     return passed();
+}
+
+fn extractJsonCandidate(output: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, output, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (trimmed[0] == '{') return trimmed;
+    return extractFencedJson(trimmed);
+}
+
+fn extractFencedJson(output: []const u8) ?[]const u8 {
+    const fence_start = std.mem.indexOf(u8, output, "```") orelse return null;
+    var body_start = fence_start + 3;
+    const line_end = std.mem.indexOfScalarPos(u8, output, body_start, '\n') orelse return null;
+    const language = std.mem.trim(u8, output[body_start..line_end], " \t\r");
+    if (language.len > 0 and !std.ascii.eqlIgnoreCase(language, "json")) return null;
+
+    body_start = line_end + 1;
+    const fence_end_relative = std.mem.indexOf(u8, output[body_start..], "```") orelse return null;
+    const body = output[body_start .. body_start + fence_end_relative];
+    const trimmed_body = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed_body.len == 0 or trimmed_body[0] != '{') return null;
+    return trimmed_body;
 }
 
 fn evaluateToolCalls(
@@ -805,6 +828,20 @@ test "evaluate json_fields passes when required fields exist" {
         std.testing.allocator,
         .{ .json_fields = .{ .required_fields = fields[0..] } },
         "{\"answer\":\"OK\",\"score\":1}",
+        null,
+        null,
+        null,
+    );
+
+    try std.testing.expect(outcome.passed);
+}
+
+test "evaluate json_fields passes for fenced JSON output" {
+    const fields = [_][]const u8{"answer"};
+    const outcome = try evaluate(
+        std.testing.allocator,
+        .{ .json_fields = .{ .required_fields = fields[0..] } },
+        "```json\n{\"answer\":\"OK\"}\n```",
         null,
         null,
         null,
