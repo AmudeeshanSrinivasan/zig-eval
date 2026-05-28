@@ -1,0 +1,40 @@
+[
+  {
+    "name": "local-product",
+    "base_url": "http://127.0.0.1:9000/v1/chat/completions",
+    "default_model": "local-eval-model",
+    "timeout_ms": 15000,
+    "retry": {
+      "max_attempts": 3,
+      "backoff_ms": 500,
+      "retry_on_status": [429, 500, 502, 503, 504]
+    }
+  },
+  {
+    "name": "product-staging",
+    "base_url": "https://product.example.com/v1/chat/completions",
+    "api_key_env": "PRODUCT_STAGING_API_KEY",
+    "default_model": "product-model",
+    "provider": "product",
+    "system_prompt": "Follow the eval instructions exactly.",
+    "timeout_ms": 30000,
+    "retry": {
+      "max_attempts": 3,
+      "backoff_ms": 500,
+      "retry_on_status": [429, 500, 502, 503, 504]
+    }
+  },
+  {
+    "name": "judge",
+    "base_url": "https://api.openai.com/v1/chat/completions",
+    "api_key_env": "OPENAI_API_KEY",
+    "default_model": "gpt-4.1-mini",
+    "system_prompt": "You are a strict eval judge. Return only the requested JSON.",
+    "timeout_ms": 30000,
+    "retry": {
+      "max_attempts": 3,
+      "backoff_ms": 500,
+      "retry_on_status": [429, 500, 502, 503, 504]
+    }
+  }
+]
